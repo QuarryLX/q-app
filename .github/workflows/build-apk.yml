@@ -1,0 +1,101 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project
+        run: |
+          if [ -f pubspec.yaml ]; then
+            echo "DIR=." >> "$GITHUB_ENV"
+            echo "Using pubspec.yaml at the repository root."
+          elif [ -f app/pubspec.yaml ]; then
+            echo "DIR=app" >> "$GITHUB_ENV"
+            echo "Using app/pubspec.yaml."
+          else
+            zips=$(ls -t ./*.zip 2>/dev/null || true)
+            if [ -z "$zips" ]; then
+              echo "::error::No pubspec.yaml and no .zip in the repository."
+              ls -la
+              exit 1
+            fi
+            echo "Archives present (newest first):"
+            echo "$zips"
+            newest=$(echo "$zips" | head -1)
+            echo "Using $newest"
+            unzip -q -o "$newest" -d /tmp/u
+            manifest=$(find /tmp/u -maxdepth 4 -name pubspec.yaml -not -path '*/.*' | head -1)
+            if [ -z "$manifest" ]; then
+              echo "::error::$newest contains no pubspec.yaml."
+              find /tmp/u -maxdepth 3 -type d
+              exit 1
+            fi
+            rm -rf unpacked && cp -a "$(dirname "$manifest")" unpacked
+            rm -rf unpacked/build unpacked/.dart_tool unpacked/android/.gradle
+            echo "DIR=unpacked" >> "$GITHUB_ENV"
+          fi
+
+      - name: Show what will be built
+        run: |
+          echo "Project: $DIR"
+          grep -nE '^name:|^version:|^  sdk:|^  flutter:' "$DIR/pubspec.yaml" || true
+          echo "--- dependency constraints ---"
+          grep -nE 'sqflite|riverpod|flutter_math|speech|tts|share_plus|file_picker|image_picker' "$DIR/pubspec.yaml" || true
+          echo "--- android config ---"
+          grep -nE 'compileSdk|targetSdk|minSdk' "$DIR/android/app/build.gradle" || true
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Report toolchain
+        run: |
+          flutter --version
+          dart --version
+
+      - name: Add Gradle wrapper
+        working-directory: ${{ env.DIR }}
+        run: |
+          flutter create --platforms=android --project-name q_app --org com.q --no-pub /tmp/s > /dev/null
+          cp -rn /tmp/s/android/gradlew /tmp/s/android/gradlew.bat android/
+          mkdir -p android/gradle/wrapper
+          cp -n /tmp/s/android/gradle/wrapper/* android/gradle/wrapper/
+          chmod +x android/gradlew
+
+      - name: Build
+        working-directory: ${{ env.DIR }}
+        run: |
+          python3 tool/gen_shaders.py
+          rm -f pubspec.lock
+          flutter pub get
+          flutter build apk --release --split-per-abi \
+            --build-number="${{ github.run_number }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Q-apk
+          path: ${{ env.DIR }}/build/app/outputs/flutter-apk/*.apk
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: ${{ env.DIR }}/build/app/outputs/flutter-apk/*.apk
