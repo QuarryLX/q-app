@@ -1,0 +1,69 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project
+        run: |
+          if [ -f pubspec.yaml ]; then
+            echo "DIR=." >> "$GITHUB_ENV"
+          elif [ -f app/pubspec.yaml ]; then
+            echo "DIR=app" >> "$GITHUB_ENV"
+          else
+            unzip -q -o ./*.zip -d /tmp/u
+            d=$(dirname "$(find /tmp/u -maxdepth 4 -name pubspec.yaml | head -1)")
+            rm -rf unpacked && cp -a "$d" unpacked
+            echo "DIR=unpacked" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Add Gradle wrapper
+        working-directory: ${{ env.DIR }}
+        run: |
+          flutter create --platforms=android --project-name q_app --org com.q --no-pub /tmp/s > /dev/null
+          cp -rn /tmp/s/android/gradlew /tmp/s/android/gradlew.bat android/
+          mkdir -p android/gradle/wrapper
+          cp -n /tmp/s/android/gradle/wrapper/* android/gradle/wrapper/
+          chmod +x android/gradlew
+
+      - name: Build
+        working-directory: ${{ env.DIR }}
+        run: |
+          python3 tool/gen_shaders.py
+          rm -f pubspec.lock
+          flutter pub get
+          flutter build apk --release --split-per-abi \
+            --build-number="${{ github.run_number }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Q-apk
+          path: ${{ env.DIR }}/build/app/outputs/flutter-apk/*.apk
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: ${{ env.DIR }}/build/app/outputs/flutter-apk/*.apk
