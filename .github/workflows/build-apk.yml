@@ -1,0 +1,157 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: '3.29.0'
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project
+        run: |
+          if [ -f pubspec.yaml ]; then
+            echo "DIR=." >> "$GITHUB_ENV"
+          elif [ -f app/pubspec.yaml ]; then
+            echo "DIR=app" >> "$GITHUB_ENV"
+          else
+            zips=$(ls -t ./*.zip 2>/dev/null || true)
+            if [ -z "$zips" ]; then
+              echo "::error::No pubspec.yaml and no .zip in the repository."
+              ls -la
+              exit 1
+            fi
+            echo "Archives present (newest first):"
+            echo "$zips"
+            newest=$(echo "$zips" | head -1)
+            echo "Using $newest"
+            unzip -q -o "$newest" -d /tmp/u
+            manifest=$(find /tmp/u -maxdepth 4 -name pubspec.yaml -not -path '*/.*' | head -1)
+            if [ -z "$manifest" ]; then
+              echo "::error::$newest contains no pubspec.yaml."
+              exit 1
+            fi
+            rm -rf unpacked && cp -a "$(dirname "$manifest")" unpacked
+            rm -rf unpacked/build unpacked/.dart_tool unpacked/android/.gradle
+            echo "DIR=unpacked" >> "$GITHUB_ENV"
+          fi
+
+      - name: Show what will be built
+        run: |
+          echo "Project: $DIR"
+          grep -nE '^name:|^version:|^  sdk:|^  flutter:' "$DIR/pubspec.yaml" || true
+          grep -nE 'sqflite' "$DIR/pubspec.yaml" || true
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Report toolchain
+        run: |
+          flutter --version
+          dart --version
+
+      - name: Regenerate android/ with Flutter's own template
+        working-directory: ${{ env.DIR }}
+        run: |
+          set -euo pipefail
+          cp -a android /tmp/android_backup
+
+          rm -rf android
+          flutter create --platforms=android --org com.q . > /tmp/create.log 2>&1 \
+            || { echo "::error::flutter create failed"; cat /tmp/create.log; exit 1; }
+
+          cp -a /tmp/android_backup/app/src/main/AndroidManifest.xml android/app/src/main/
+          rm -rf android/app/src/main/res
+          cp -a /tmp/android_backup/app/src/main/res android/app/src/main/
+          rm -rf android/app/src/main/kotlin
+          cp -a /tmp/android_backup/app/src/main/kotlin android/app/src/main/
+
+          for f in android/app/build.gradle android/app/build.gradle.kts; do
+            [ -f "$f" ] || continue
+            sed -i -E 's/com\.q\.q_app/com.q.console/g' "$f"
+            sed -i -E 's/minSdk = flutter\.minSdkVersion/minSdk = 26/' "$f"
+            sed -i -E 's/minSdkVersion flutter\.minSdkVersion/minSdkVersion 26/' "$f"
+            echo "--- $f ---"
+            grep -nE 'namespace|applicationId|compileSdk|targetSdk|minSdk' "$f" || true
+          done
+
+          [ -f /tmp/android_backup/app/proguard-rules.pro ] \
+            && cp /tmp/android_backup/app/proguard-rules.pro android/app/ || true
+
+          echo "--- generated AGP / Kotlin / Gradle ---"
+          grep -nE 'com.android.application|kotlin.android' android/settings.gradle* || true
+          grep -n 'distributionUrl' android/gradle/wrapper/gradle-wrapper.properties || true
+
+      - name: Build
+        working-directory: ${{ env.DIR }}
+        run: |
+          set -o pipefail
+          python3 tool/gen_shaders.py
+          rm -f pubspec.lock
+          flutter pub get
+
+          if flutter build apk --release --split-per-abi \
+               --build-number="${{ github.run_number }}" 2>&1 | tee /tmp/build.log; then
+            echo "Build succeeded."
+            exit 0
+          fi
+
+          echo "::error::Gradle build failed. Extracted cause:"
+          grep -nE "What went wrong|^e: |error:|FAILURE:|Could not (resolve|find|determine)" /tmp/build.log \
+            | head -30 | sed 's/^/::error::/' || true
+          echo "--- last 60 lines ---"
+          tail -60 /tmp/build.log
+          exit 1
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          found=( "$DIR"/build/app/outputs/flutter-apk/*.apk )
+          if [ ${#found[@]} -eq 0 ]; then
+            echo "::error::Build reported success but produced no APK."
+            find "$DIR/build" -name '*.apk' || true
+            exit 1
+          fi
+          for f in "${found[@]}"; do cp "$f" dist/; done
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: |
+            /tmp/build.log
+            /tmp/create.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Q-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: dist/*.apk
