@@ -1,0 +1,295 @@
+# Builds a release APK on GitHub Actions.
+#
+# ---------------------------------------------------------------------------
+# HOW TO USE THIS -- READ THIS PART
+# ---------------------------------------------------------------------------
+# This workflow is built for a repository that contains the project as a ZIP
+# ARCHIVE, which is the simplest thing to upload from a phone. Put these two
+# things at the repository root:
+#
+#     q_app_final_fix.zip
+#     .github/workflows/build-apk.yml
+#
+# The workflow unpacks the archive in the runner, finds pubspec.yaml inside it,
+# and builds from there. Nothing else needs to be committed, and the project
+# does not need to be unpacked by hand.
+#
+# It also still works if the project is committed as plain files instead of a
+# zip -- the `locate` job looks for an archive first and falls back to a plain
+# checkout. So either layout is fine, no edit required.
+#
+# ---------------------------------------------------------------------------
+# Notes that matter
+# ---------------------------------------------------------------------------
+#   * The `secrets` context is NOT allowed inside an `if:` expression. GitHub
+#     rejects the entire file at parse time with "Unrecognized named-value:
+#     'secrets'". Secrets are mapped to job-level `env` and the `if:` tests the
+#     env value instead.
+#
+#   * `flutter build apk` is invoked directly, not `flutter test`. There is no
+#     test directory in this project, so a `flutter test` step would fail with
+#     "No test files found" and block the artifact.
+#
+#   * Release signing is optional. Without the four signing secrets the build
+#     falls back to the debug keystore, which is installable but not
+#     distributable -- see android/app/build.gradle.
+
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: "3.35.7"
+  JAVA_VERSION: "17"
+  # Directory the archive is unpacked into. Kept outside the checkout so the
+  # two never mix.
+  UNPACK_DIR: ${{ github.workspace }}/_src
+
+jobs:
+  locate:
+    name: Locate project
+    runs-on: ubuntu-latest
+    outputs:
+      root: ${{ steps.find.outputs.root }}
+      mode: ${{ steps.find.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect checkout
+        # Always prints what the runner received. When the project cannot be
+        # found this is what tells the difference between "archive missing",
+        # "wrong branch" and "wrong repo".
+        run: |
+          echo "=== tracked files at depth 1 ==="
+          git ls-files | awk -F/ '{print $1}' | sort -u
+          echo
+          echo "=== total tracked files ==="
+          git ls-files | wc -l
+          echo
+          echo "=== zip archives found ==="
+          git ls-files | grep -i '\.zip$' || echo "(none tracked)"
+          echo
+          echo "=== top-level listing ==="
+          ls -a
+
+      - name: Unpack archive if present
+        id: unpack
+        run: |
+          set -euo pipefail
+          ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' -print -quit)
+          if [ -n "$ZIP" ]; then
+            echo "Found archive: $ZIP"
+            mkdir -p "$UNPACK_DIR"
+            unzip -q -o "$ZIP" -d "$UNPACK_DIR"
+            echo "Unpacked into $UNPACK_DIR"
+            echo "mode=zip" >> "$GITHUB_OUTPUT"
+            echo "search=$UNPACK_DIR" >> "$GITHUB_OUTPUT"
+          else
+            echo "No archive in the repository; treating the checkout as source."
+            echo "mode=source" >> "$GITHUB_OUTPUT"
+            echo "search=." >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Find pubspec.yaml
+        id: find
+        run: |
+          set -euo pipefail
+          SEARCH="${{ steps.unpack.outputs.search }}"
+          ROOT=$(find "$SEARCH" \
+              -name pubspec.yaml \
+              -not -path '*/build/*' \
+              -not -path '*/.dart_tool/*' \
+              -print -quit)
+          if [ -z "$ROOT" ]; then
+            {
+              echo "### No pubspec.yaml found"
+              echo
+              echo "Searched: \`$SEARCH\`"
+              echo
+              echo "Tracked top-level entries:"
+              echo '```'
+              git ls-files | awk -F/ '{print $1}' | sort -u
+              echo '```'
+              echo
+              echo "Put \`q_app_final_fix.zip\` at the repository root, or commit"
+              echo "the project as plain files."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::No pubspec.yaml found under '$SEARCH'. See the job summary."
+            exit 1
+          fi
+          ROOT=$(dirname "$ROOT")
+          # Keep it absolute so every later job can use it after its own checkout.
+          ROOT=$(cd "$ROOT" && pwd)
+          echo "Project root: $ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm layout
+        run: |
+          set -euo pipefail
+          ROOT="${{ steps.find.outputs.root }}"
+          echo "mode         : ${{ steps.unpack.outputs.mode }}"
+          echo "pubspec.yaml : $ROOT/pubspec.yaml"
+          echo "android dir  : $ROOT/android"
+          test -d "$ROOT/android" || {
+            echo "::error::No android/ directory next to pubspec.yaml (looked in '$ROOT')"
+            exit 1
+          }
+
+  check:
+    name: Analyze
+    runs-on: ubuntu-latest
+    needs: locate
+    env:
+      PROJECT_ROOT: ${{ needs.locate.outputs.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack archive
+        run: |
+          set -euo pipefail
+          ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' -print -quit)
+          if [ -n "$ZIP" ]; then
+            mkdir -p "$UNPACK_DIR"
+            unzip -q -o "$ZIP" -d "$UNPACK_DIR"
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: Static analysis
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+  apk:
+    name: Build release APK
+    runs-on: ubuntu-latest
+    needs: [locate, check]
+    env:
+      PROJECT_ROOT: ${{ needs.locate.outputs.root }}
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack archive
+        run: |
+          set -euo pipefail
+          ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' -print -quit)
+          if [ -n "$ZIP" ]; then
+            mkdir -p "$UNPACK_DIR"
+            unzip -q -o "$ZIP" -d "$UNPACK_DIR"
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Show toolchain
+        run: |
+          flutter --version
+          java -version
+          echo "Project root: $PROJECT_ROOT"
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: Decode keystore
+        if: env.KEYSTORE_BASE64 != ''
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          cat > android/key.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: Build split release APKs
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          flutter build apk \
+            --release \
+            --split-per-abi \
+            --dart-define=BUILD_NUMBER="${GITHUB_RUN_NUMBER}"
+
+      - name: List artifacts
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: ls -lh build/app/outputs/flutter-apk/
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: q-release-apk
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  universal:
+    name: Build universal APK
+    runs-on: ubuntu-latest
+    needs: [locate, check]
+    env:
+      PROJECT_ROOT: ${{ needs.locate.outputs.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack archive
+        run: |
+          set -euo pipefail
+          ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' -print -quit)
+          if [ -n "$ZIP" ]; then
+            mkdir -p "$UNPACK_DIR"
+            unzip -q -o "$ZIP" -d "$UNPACK_DIR"
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: Build universal release APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter build apk --release
+
+      - name: Upload universal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: q-universal-apk
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
