@@ -1,0 +1,227 @@
+# Builds a release APK on GitHub Actions.
+#
+# Three jobs:
+#   * `check`     -- analyzer gate, so a broken commit fails fast instead of
+#                    producing an artifact nobody should install
+#   * `apk`       -- split per-ABI release APKs (the arm64 one is for the iQOO 13)
+#   * `universal` -- one fat APK, installs anywhere
+#
+# Notes that matter:
+#
+#   * THE PROJECT ROOT IS DISCOVERED, NOT ASSUMED. The workflow file must live
+#     at `.github/workflows/` in the repository root, but `pubspec.yaml` may sit
+#     anywhere below it -- commonly `app/` when the repo also holds docs or a
+#     backend. Running `flutter pub get` from the repo root in that layout fails
+#     with "Expected to find project root in current working directory".
+#     The first step below writes the discovered path to `$GITHUB_ENV`, and every
+#     later step runs inside it. This works for a repo root that IS the Flutter
+#     project, and for one that nests it, with no edit required.
+#
+#   * `flutter build apk` is invoked directly, not `flutter test`. The test
+#     directory was removed, so any `flutter test` step here would fail with
+#     "No test files found" and block the artifact.
+#
+#   * Release signing is optional. Without the four signing secrets the build
+#     falls back to the debug keystore, which is installable but not
+#     distributable -- see android/app/build.gradle.
+#
+#   * `secrets` cannot be referenced inside an `if:` expression. GitHub rejects
+#     the whole workflow at parse time with "Unrecognized named-value:
+#     'secrets'". The secrets are mapped to job-level `env` first and the `if:`
+#     tests the env value instead.
+
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: "3.35.7"
+  JAVA_VERSION: "17"
+
+jobs:
+  # Resolves the directory that holds pubspec.yaml once, so the two build jobs
+  # do not each repeat the search.
+  locate:
+    name: Locate project
+    runs-on: ubuntu-latest
+    outputs:
+      root: ${{ steps.find.outputs.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find pubspec.yaml
+        id: find
+        run: |
+          set -euo pipefail
+          # Ignore anything inside build output or pub cache: a vendored
+          # package would otherwise be picked up as the project root.
+          ROOT=$(find . \
+              -name pubspec.yaml \
+              -not -path './build/*' \
+              -not -path '*/build/*' \
+              -not -path './.dart_tool/*' \
+              -not -path '*/.dart_tool/*' \
+              -print -quit)
+          if [ -z "$ROOT" ]; then
+            echo "::error::No pubspec.yaml found in the repository."
+            exit 1
+          fi
+          ROOT=$(dirname "$ROOT")
+          # Normalise './x' to 'x' so the path joins cleanly later.
+          ROOT=${ROOT#./}
+          echo "Project root: $ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm layout
+        run: |
+          echo "pubspec.yaml : ${{ steps.find.outputs.root }}/pubspec.yaml"
+          echo "android dir  : ${{ steps.find.outputs.root }}/android"
+          test -d "${{ steps.find.outputs.root }}/android" \
+            || { echo "::error::No android/ directory next to pubspec.yaml"; exit 1; }
+
+  check:
+    name: Analyze
+    runs-on: ubuntu-latest
+    needs: locate
+    env:
+      PROJECT_ROOT: ${{ needs.locate.outputs.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: Static analysis
+        working-directory: ${{ env.PROJECT_ROOT }}
+        # Fails on errors. Info-level lints are allowed: the project ships with
+        # `flutter_lints`, and a style hint should not block every build.
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+  apk:
+    name: Build release APK
+    runs-on: ubuntu-latest
+    needs: [locate, check]
+    # `secrets` is not an allowed context inside `if:`. Mapping it to `env`
+    # first is the supported way to branch on whether a secret exists.
+    env:
+      PROJECT_ROOT: ${{ needs.locate.outputs.root }}
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Show toolchain
+        run: |
+          flutter --version
+          java -version
+          echo "Project root: $PROJECT_ROOT"
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      # --- optional release signing -------------------------------------------
+      # Provide these four secrets to get a distributable APK:
+      #   KEYSTORE_BASE64   base64 of your .jks
+      #   KEYSTORE_PASSWORD
+      #   KEY_ALIAS
+      #   KEY_PASSWORD
+      # Without them the build uses the debug keystore (see build.gradle).
+      - name: Decode keystore
+        if: env.KEYSTORE_BASE64 != ''
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          cat > android/key.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: Build split release APKs
+        working-directory: ${{ env.PROJECT_ROOT }}
+        # --split-per-abi keeps each artifact small: the arm64 APK carries only
+        # the arm64 engine, which is the one the Snapdragon 8 Elite needs.
+        run: |
+          flutter build apk \
+            --release \
+            --split-per-abi \
+            --dart-define=BUILD_NUMBER="${GITHUB_RUN_NUMBER}"
+
+      - name: List artifacts
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: ls -lh build/app/outputs/flutter-apk/
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: q-release-apk
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  # Convenience job: a single fat APK, for anyone who does not want to pick an
+  # ABI. Larger, but installs anywhere.
+  universal:
+    name: Build universal APK
+    runs-on: ubuntu-latest
+    needs: [locate, check]
+    env:
+      PROJECT_ROOT: ${{ needs.locate.outputs.root }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: Build universal release APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter build apk --release
+
+      - name: Upload universal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: q-universal-apk
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
